@@ -26,6 +26,67 @@ describe("TokenStore", () => {
 		expect(store.registeredClient).toBeUndefined();
 	});
 
+	it("server ID ごとに資格情報を隔離し、上流変更後は再利用しない", async () => {
+		const secrets = memorySecrets({ "credentials:one": JSON.stringify(STORED) });
+		const store = await TokenStore.load({
+			serverId: "one",
+			upstreamUrl: UPSTREAM,
+			secrets,
+			refresh: vi.fn(),
+			now: () => 0,
+			onChange: vi.fn(),
+		});
+		expect(store.authState).toBe("signed-in");
+		const moved = await TokenStore.load({
+			serverId: "one",
+			upstreamUrl: new URL("https://changed.example.com"),
+			secrets,
+			refresh: vi.fn(),
+			now: () => 0,
+			onChange: vi.fn(),
+		});
+		expect(moved.authState).toBe("signed-out");
+	});
+
+	it("migrates matching legacy credentials by verified copy and retains the old key", async () => {
+		const legacy = JSON.stringify(STORED);
+		const secrets = memorySecrets({ credentials: legacy });
+		const store = await TokenStore.load({
+			serverId: "server-a",
+			migrateLegacy: true,
+			upstreamUrl: UPSTREAM,
+			secrets,
+			refresh: vi.fn(),
+			now: () => 0,
+			onChange: vi.fn(),
+		});
+		expect(store.authState).toBe("signed-in");
+		expect(secrets.values.get("credentials:server-a")).toBe(legacy);
+		expect(secrets.values.get("credentials")).toBe(legacy);
+		await store.signOut();
+		expect(secrets.values.has("credentials:server-a")).toBe(false);
+		expect(secrets.values.has("credentials")).toBe(false);
+	});
+
+	it("refreshes concurrently with each server's own token and secret key", async () => {
+		const secrets = memorySecrets({
+			"credentials:a": JSON.stringify({ ...STORED, refreshToken: "refresh-a" }),
+			"credentials:b": JSON.stringify({ ...STORED, refreshToken: "refresh-b" }),
+		});
+		const refresh = vi.fn<RefreshTokens>(async ({ refreshToken }) =>
+			tokenSet(`access-${refreshToken}`, `next-${refreshToken}`),
+		);
+		const options = { upstreamUrl: UPSTREAM, secrets, refresh, now: () => 0, onChange: vi.fn() };
+		const a = await TokenStore.load({ ...options, serverId: "a" });
+		const b = await TokenStore.load({ ...options, serverId: "b" });
+		await expect(Promise.all([a.getAccessToken(), b.getAccessToken()])).resolves.toEqual([
+			"access-refresh-a",
+			"access-refresh-b",
+		]);
+		expect(secrets.values.get("credentials:a")).toContain("next-refresh-a");
+		expect(secrets.values.get("credentials:b")).toContain("next-refresh-b");
+	});
+
 	it("壊れた資格情報は読み込みに失敗する", async () => {
 		const secrets = memorySecrets({ credentials: "{" });
 

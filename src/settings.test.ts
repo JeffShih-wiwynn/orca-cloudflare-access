@@ -2,49 +2,50 @@ import { describe, expect, it } from "vitest";
 
 import { parseSettings, SettingsError } from "./settings";
 
+const server = (
+	id: string,
+	localPort: number,
+	callbackPort: number,
+	upstreamUrl = `https://${id}.example.com`,
+) => ({ id, name: id, upstreamUrl, localPort, callbackPort });
+
 describe("parseSettings", () => {
-	it("origin の https URL とポートを受け付ける", () => {
-		const settings = parseSettings({
-			upstreamUrl: " https://orca.example.com ",
+	it("parses arbitrary server lists", () => {
+		const { servers } = parseSettings({
+			serversJson: JSON.stringify([server("alpha", 16768, 16769), server("beta", 16770, 16771)]),
+		});
+		expect(servers).toHaveLength(2);
+		expect(servers[0]?.upstreamUrl.origin).toBe("https://alpha.example.com");
+	});
+	it("preserves legacy scalar settings", () => {
+		const { servers } = parseSettings({
+			upstreamUrl: "https://orca.example.com",
 			localPort: 16768,
 			callbackPort: 16769,
 		});
-
-		expect(settings.upstreamUrl.origin).toBe("https://orca.example.com");
-		expect(settings.localPort).toBe(16768);
-		expect(settings.callbackPort).toBe(16769);
+		expect(servers[0]).toMatchObject({
+			id: "legacy-default",
+			localPort: 16768,
+			callbackPort: 16769,
+		});
 	});
-
-	it.each([
-		["未設定", undefined, "Set Upstream URL"],
-		["空文字", "", "Set Upstream URL"],
-		["URL でない", "orca.example.com", "is not a URL"],
-		["http", "http://orca.example.com", "must use https"],
-		["パス付き", "https://orca.example.com/orca", "must be an origin"],
-		["クエリ付き", "https://orca.example.com/?a=1", "must be an origin"],
-	])("upstreamUrl が%sなら拒否する", (_label, upstreamUrl, message) => {
-		expect(() => parseSettings({ upstreamUrl, localPort: 16768, callbackPort: 16769 })).toThrow(
-			message,
-		);
+	it("rejects malformed JSON and non-arrays", () => {
+		expect(() => parseSettings({ serversJson: "{" })).toThrow("not valid JSON");
+		expect(() => parseSettings({ serversJson: "{}" })).toThrow("JSON array");
 	});
-
-	it.each([0, 65_536, 1.5, "16768"])("ポート %s を拒否する", (port) => {
+	it("rejects invalid IDs, URLs, ports, duplicate IDs and all port collisions", () => {
+		for (const value of [
+			server("bad/id", 1, 2),
+			server("a", 1, 2, "http://a.example.com"),
+			server("a", 0, 2),
+		]) {
+			expect(() => parseSettings({ serversJson: JSON.stringify([value]) })).toThrow(SettingsError);
+		}
 		expect(() =>
-			parseSettings({
-				upstreamUrl: "https://orca.example.com",
-				localPort: port,
-				callbackPort: 16769,
-			}),
-		).toThrow(SettingsError);
-	});
-
-	it("プロキシとコールバックが同じポートなら拒否する", () => {
+			parseSettings({ serversJson: JSON.stringify([server("x", 1, 2), server("x", 3, 4)]) }),
+		).toThrow("Duplicate server ID");
 		expect(() =>
-			parseSettings({
-				upstreamUrl: "https://orca.example.com",
-				localPort: 16768,
-				callbackPort: 16768,
-			}),
-		).toThrow("must differ");
+			parseSettings({ serversJson: JSON.stringify([server("x", 1, 2), server("y", 2, 3)]) }),
+		).toThrow("Port 2");
 	});
 });

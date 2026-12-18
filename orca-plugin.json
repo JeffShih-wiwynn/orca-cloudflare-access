@@ -1,8 +1,8 @@
 {
 	"$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
 	"manifestVersion": 2,
-	"id": "cloudflare-access",
-	"name": "Cloudflare Access",
+	"id": "cloudflare-access-multiserver",
+	"name": "Cloudflare Access Multi-server (Development)",
 	"version": "0.1.2",
 	"description": "Relays Orca Remote Server connections through Cloudflare Access, signing in with Managed OAuth.",
 	"author": {
@@ -35,6 +35,14 @@
 				"title": "Cloudflare Access: Sign in or show status"
 			}
 		],
+		"panels": [
+			{
+				"id": "servers",
+				"title": "Cloudflare Access Servers",
+				"entry": "src/panel.html",
+				"ui": "html"
+			}
+		],
 		"statusBarItems": [
 			{
 				"id": "status",
@@ -44,6 +52,14 @@
 			}
 		],
 		"settings": [
+			{
+				"key": "serversJson",
+				"title": "Servers (JSON)",
+				"description": "JSON array of servers. Each entry requires id, upstreamUrl, localPort, and callbackPort; name is optional.",
+				"type": "string",
+				"multiline": true,
+				"placeholder": "[{\"id\":\"server-a\",\"name\":\"Server A\",\"upstreamUrl\":\"https://orca.example.com\",\"localPort\":16768,\"callbackPort\":16769}]"
+			},
 			{
 				"key": "upstreamUrl",
 				"title": "Upstream URL",

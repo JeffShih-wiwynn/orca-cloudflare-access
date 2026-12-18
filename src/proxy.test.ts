@@ -58,6 +58,30 @@ describe("startProxy", () => {
 		expect(onActiveCountChange).toHaveBeenLastCalledWith(2);
 	});
 
+	it("separate proxy instances relay concurrently to isolated upstreams and tokens", async () => {
+		const upstreamA = await startUpstream(cleanups);
+		const upstreamB = await startUpstream(cleanups);
+		const proxyA = await start(cleanups, {
+			upstreamUrl: upstreamA.url,
+			getAccessToken: async () => "token-a",
+		});
+		const proxyB = await start(cleanups, {
+			upstreamUrl: upstreamB.url,
+			getAccessToken: async () => "token-b",
+		});
+		const [a, b] = await Promise.all([connect(proxyA.port, "/a"), connect(proxyB.port, "/b")]);
+		a.socket.write("alpha");
+		b.socket.write("beta");
+		await expect(Promise.all([readOnce(a.socket), readOnce(b.socket)])).resolves.toEqual([
+			"echo:alpha",
+			"echo:beta",
+		]);
+		expect(upstreamA.lastHeaders?.authorization).toBe("Bearer token-a");
+		expect(upstreamB.lastHeaders?.authorization).toBe("Bearer token-b");
+		a.socket.destroy();
+		b.socket.destroy();
+	});
+
 	it("アクセストークンを得られなければ上流に送らず 401 を返す", async () => {
 		const upstream = await startUpstream(cleanups);
 		const proxy = await start(cleanups, {

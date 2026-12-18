@@ -4,6 +4,7 @@ import { isRecord, readString, readStringArray } from "./json";
 
 export type Fetch = typeof fetch;
 export type RandomBytes = (size: number) => Buffer;
+export type NetworkDiagnostic = (stage: string, error: unknown) => void;
 
 export type AuthorizationServer = {
 	authorizationEndpoint: URL;
@@ -46,11 +47,22 @@ const STATE_BYTES = 32;
 export async function discoverAuthorizationServer({
 	resource,
 	fetch,
+	diagnose,
+	signal,
 }: {
 	resource: URL;
 	fetch: Fetch;
+	diagnose?: NetworkDiagnostic;
+	signal?: AbortSignal;
 }): Promise<AuthorizationServer> {
-	const challenge = await send(fetch, resource, { redirect: "manual" });
+	const challenge = await send(
+		fetch,
+		resource,
+		{ redirect: "manual" },
+		"resource challenge",
+		diagnose,
+		signal,
+	);
 	await challenge.body?.cancel();
 	if (challenge.status >= 300 && challenge.status < 400) {
 		throw new OAuthError(
@@ -71,13 +83,25 @@ export async function discoverAuthorizationServer({
 		);
 	}
 
-	const resourceMetadata = await getJson(fetch, new URL(resourceMetadataUrl));
+	const resourceMetadata = await getJson(
+		fetch,
+		new URL(resourceMetadataUrl),
+		"protected-resource metadata",
+		diagnose,
+		signal,
+	);
 	const issuer = readStringArray(resourceMetadata, "authorization_servers")?.[0];
 	if (issuer === undefined) {
 		throw new OAuthError("Resource metadata has no authorization_servers.");
 	}
 
-	const metadata = await getJson(fetch, new URL("/.well-known/oauth-authorization-server", issuer));
+	const metadata = await getJson(
+		fetch,
+		new URL("/.well-known/oauth-authorization-server", issuer),
+		"authorization-server metadata",
+		diagnose,
+		signal,
+	);
 
 	return parseAuthorizationServerMetadata(metadata);
 }
@@ -87,25 +111,41 @@ export async function registerClient({
 	redirectUri,
 	resource,
 	fetch,
+	diagnose,
+	signal,
 }: {
 	server: AuthorizationServer;
 	redirectUri: string;
 	resource: URL;
 	fetch: Fetch;
+	diagnose?: NetworkDiagnostic;
+	signal?: AbortSignal;
 }): Promise<string> {
-	const response = await send(fetch, server.registrationEndpoint, {
-		method: "POST",
-		headers: { "content-type": "application/json", accept: "application/json" },
-		body: JSON.stringify({
-			client_name: "Orca Cloudflare Access",
-			redirect_uris: [redirectUri],
-			token_endpoint_auth_method: "none",
-			grant_types: ["authorization_code", "refresh_token"],
-			response_types: ["code"],
-			resource: resource.origin,
-		}),
-	});
-	const body = await readJsonBody(response, "Client registration");
+	const response = await send(
+		fetch,
+		server.registrationEndpoint,
+		{
+			method: "POST",
+			headers: { "content-type": "application/json", accept: "application/json" },
+			body: JSON.stringify({
+				client_name: "Orca Cloudflare Access",
+				redirect_uris: [redirectUri],
+				token_endpoint_auth_method: "none",
+				grant_types: ["authorization_code", "refresh_token"],
+				response_types: ["code"],
+				resource: resource.origin,
+			}),
+		},
+		"client registration",
+		diagnose,
+		signal,
+	);
+	const body = await readJsonBody(
+		response,
+		"Client registration",
+		"client registration response",
+		diagnose,
+	);
 
 	const clientId = readString(body, "client_id");
 	if (clientId === undefined) {
@@ -163,6 +203,8 @@ export async function exchangeAuthorizationCode({
 	verifier,
 	redirectUri,
 	fetch,
+	diagnose,
+	signal,
 }: {
 	server: AuthorizationServer;
 	clientId: string;
@@ -170,14 +212,23 @@ export async function exchangeAuthorizationCode({
 	verifier: string;
 	redirectUri: string;
 	fetch: Fetch;
+	diagnose?: NetworkDiagnostic;
+	signal?: AbortSignal;
 }): Promise<TokenSet> {
-	return await requestTokens(fetch, server, {
-		grant_type: "authorization_code",
-		client_id: clientId,
-		code,
-		code_verifier: verifier,
-		redirect_uri: redirectUri,
-	});
+	return await requestTokens(
+		fetch,
+		server,
+		{
+			grant_type: "authorization_code",
+			client_id: clientId,
+			code,
+			code_verifier: verifier,
+			redirect_uri: redirectUri,
+		},
+		"authorization-code exchange",
+		diagnose,
+		signal,
+	);
 }
 
 export async function refreshAccessToken({
@@ -185,17 +236,28 @@ export async function refreshAccessToken({
 	clientId,
 	refreshToken,
 	fetch,
+	diagnose,
+	signal,
 }: {
 	server: AuthorizationServer;
 	clientId: string;
 	refreshToken: string;
 	fetch: Fetch;
+	diagnose?: NetworkDiagnostic;
+	signal?: AbortSignal;
 }): Promise<TokenSet> {
-	return await requestTokens(fetch, server, {
-		grant_type: "refresh_token",
-		client_id: clientId,
-		refresh_token: refreshToken,
-	});
+	return await requestTokens(
+		fetch,
+		server,
+		{
+			grant_type: "refresh_token",
+			client_id: clientId,
+			refresh_token: refreshToken,
+		},
+		"token refresh",
+		diagnose,
+		signal,
+	);
 }
 
 function parseAuthorizationServerMetadata(metadata: Record<string, unknown>): AuthorizationServer {
@@ -232,18 +294,28 @@ async function requestTokens(
 	fetch: Fetch,
 	server: AuthorizationServer,
 	params: Record<string, string>,
+	stage: string,
+	diagnose?: NetworkDiagnostic,
+	signal?: AbortSignal,
 ): Promise<TokenSet> {
-	const response = await send(fetch, server.tokenEndpoint, {
-		method: "POST",
-		headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-		body: new URLSearchParams(params),
-	});
+	const response = await send(
+		fetch,
+		server.tokenEndpoint,
+		{
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+			body: new URLSearchParams(params),
+		},
+		stage,
+		diagnose,
+		signal,
+	);
 	if (response.status === 400 || response.status === 401) {
 		const error = await readErrorCode(response);
 		throw new TokenRejectedError(`Token request was rejected: ${error ?? response.status}.`);
 	}
 
-	const body = await readJsonBody(response, "Token request");
+	const body = await readJsonBody(response, "Token request", `${stage} response`, diagnose);
 	const accessToken = readString(body, "access_token");
 	const expiresIn = body["expires_in"];
 	if (accessToken === undefined || typeof expiresIn !== "number") {
@@ -257,21 +329,52 @@ async function requestTokens(
 	};
 }
 
-async function getJson(fetch: Fetch, url: URL): Promise<Record<string, unknown>> {
-	const response = await send(fetch, url, { headers: { accept: "application/json" } });
+async function getJson(
+	fetch: Fetch,
+	url: URL,
+	stage: string,
+	diagnose?: NetworkDiagnostic,
+	signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+	const response = await send(
+		fetch,
+		url,
+		{ headers: { accept: "application/json" } },
+		stage,
+		diagnose,
+		signal,
+	);
 
-	return await readJsonBody(response, `GET ${url.href}`);
+	return await readJsonBody(
+		response,
+		`GET ${url.origin}${url.pathname}`,
+		`${stage} response`,
+		diagnose,
+	);
 }
 
-async function send(fetch: Fetch, url: URL, init: RequestInit): Promise<Response> {
+async function send(
+	fetch: Fetch,
+	url: URL,
+	init: RequestInit,
+	stage: string,
+	diagnose?: NetworkDiagnostic,
+	signal?: AbortSignal,
+): Promise<Response> {
 	try {
-		return await fetch(url, init);
+		return await fetch(url, signal === undefined ? init : { ...init, signal });
 	} catch (error) {
-		throw new OAuthError(`Could not reach ${url.origin}.`, { cause: error });
+		diagnose?.(stage, error);
+		throw new OAuthError(`Could not reach ${url.origin} during ${stage}.`, { cause: error });
 	}
 }
 
-async function readJsonBody(response: Response, label: string): Promise<Record<string, unknown>> {
+async function readJsonBody(
+	response: Response,
+	label: string,
+	stage?: string,
+	diagnose?: NetworkDiagnostic,
+): Promise<Record<string, unknown>> {
 	if (!response.ok) {
 		await response.body?.cancel();
 		throw new OAuthError(`${label} failed with ${response.status}.`);
@@ -281,6 +384,7 @@ async function readJsonBody(response: Response, label: string): Promise<Record<s
 	try {
 		body = await response.json();
 	} catch (error) {
+		if (stage !== undefined && !(error instanceof SyntaxError)) diagnose?.(stage, error);
 		throw new OAuthError(`${label} returned a body that is not JSON.`, { cause: error });
 	}
 	if (!isRecord(body)) {

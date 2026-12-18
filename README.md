@@ -59,11 +59,37 @@ Add `orca.example.com` to Access as a self-hosted application and configure it a
 
 ### Settings
 
-| Setting             | Default         | Description                                                            |
-| ------------------- | --------------- | ---------------------------------------------------------------------- |
-| Upstream URL        | None (required) | Origin of the Orca server protected by Access                          |
-| Local proxy port    | `16768`         | Port the proxy listens on. Must match the server's `--pairing-address` |
-| OAuth callback port | `16769`         | Port that receives the sign-in redirect                                |
+To configure more than one server, set **Servers (JSON)** to a JSON array. Each entry has a stable `id`, an optional display `name`, an HTTPS origin, a local proxy port and an OAuth callback port. IDs should be kept unchanged when editing a server because they identify its saved credentials.
+
+```json
+[
+	{
+		"id": "server-a",
+		"name": "Server A",
+		"upstreamUrl": "https://server-a.example.com",
+		"localPort": 16768,
+		"callbackPort": 16769
+	},
+	{
+		"id": "server-b",
+		"name": "Server B",
+		"upstreamUrl": "https://server-b.example.com",
+		"localPort": 16770,
+		"callbackPort": 16771
+	}
+]
+```
+
+Ports must be unique across every proxy and callback listener. A bad JSON value or collision is rejected while existing sessions continue running. Changing a server's upstream origin invalidates its stored client credentials; sign in again after the updated proxy starts. The Cloudflare Access Servers panel provides per-server status, sign-in, and sign-out actions. Orca command handlers receive host context rather than typed user arguments, so targeted server actions live in the panel. With one server, the original commands continue to work without an ID.
+
+The original scalar settings remain supported when **Servers (JSON)** is empty. They map to the reserved ID `legacy-default` and continue to use the existing `credentials` secret. A later server-list configuration can copy matching legacy credentials into that server's per-ID secret; the original secret is retained until the migrated server is explicitly signed out. Credentials are never copied when the configured upstream origin differs.
+
+| Setting             | Default         | Description                                                             |
+| ------------------- | --------------- | ----------------------------------------------------------------------- |
+| Upstream URL        | None (required) | Origin of the Orca server protected by Access                           |
+| Local proxy port    | `16768`         | Port the proxy listens on. Must match the server's `--pairing-address`  |
+| OAuth callback port | `16769`         | Port that receives the sign-in redirect                                 |
+| Servers (JSON)      | Empty           | Optional JSON array replacing the scalar settings with multiple servers |
 
 ### Status bar
 
@@ -82,6 +108,8 @@ The command palette has Sign in, Sign out and Show status. Sign out deletes the 
 ## Troubleshooting
 
 `orca plugin logs shun-shobon.cloudflare-access` shows connection starts and ends, upstream status codes, and whether token refreshes succeeded. Tokens are never logged.
+
+OAuth network failures also log the failed request stage (resource challenge, metadata, client registration, authorization-code exchange, or token refresh) and sanitized nested runtime error details such as DNS/TLS/socket error codes and host information. Request and response bodies, authorization headers, and URL query values are never included. Use these log entries to distinguish a plugin worker DNS, IPv4/IPv6, TLS, timeout, or connection failure from an OAuth response error.
 
 To check whether Access lets a WebSocket upgrade with a bearer token through, get a token by hand and run the following. A `101 Switching Protocols` response means it does.
 

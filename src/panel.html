@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Cloudflare Access Servers</title>
+		<style>
+			body {
+				font:
+					13px system-ui,
+					sans-serif;
+				margin: 16px;
+				color: var(--orca-foreground, inherit);
+			}
+			#servers {
+				display: grid;
+				gap: 12px;
+			}
+			article {
+				border: 1px solid var(--orca-border, #8885);
+				border-radius: 8px;
+				padding: 12px;
+			}
+			h2 {
+				margin: 0 0 6px;
+				font-size: 15px;
+			}
+			p {
+				margin: 4px 0;
+				overflow-wrap: anywhere;
+			}
+			.actions {
+				display: flex;
+				gap: 8px;
+				margin-top: 10px;
+			}
+			button {
+				padding: 5px 9px;
+				cursor: pointer;
+			}
+			#message {
+				min-height: 1.5em;
+			}
+		</style>
+	</head>
+	<body>
+		<h1>Remote servers</h1>
+		<p id="message" role="status"></p>
+		<section id="servers" aria-live="polite"></section>
+		<script type="module" src="./panel.js"></script>
+	</body>
+</html>

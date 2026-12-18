@@ -1,5 +1,6 @@
 import type { OpenBrowser } from "./browser";
 import { callbackRedirectUri, startCallbackServer } from "./callback-server";
+import { formatNetworkFailure } from "./network-diagnostics";
 import {
 	buildAuthorizationUrl,
 	createPkce,
@@ -13,10 +14,10 @@ import type { AuthorizationServer, Fetch, RandomBytes } from "./oauth";
 import { startProxy } from "./proxy";
 import type { Proxy } from "./proxy";
 import { parseSettings } from "./settings";
-import type { Settings } from "./settings";
+import type { ServerConfig } from "./settings";
 import { deriveStatus, describeStatus, needsSignIn, toStatusBarView } from "./status";
 import type { Status, StatusBarView } from "./status";
-import { clearCredentials, TokenStore } from "./token-store";
+import { TokenStore } from "./token-store";
 import type { RegisteredClient, SecretsPort } from "./token-store";
 
 export type AppPorts = {
@@ -30,211 +31,304 @@ export type AppPorts = {
 	randomBytes: RandomBytes;
 	now: () => number;
 };
-
+type SignIn = { controller: AbortController; done: Promise<void> };
 type Session = {
-	settings: Settings;
+	settings: ServerConfig;
 	tokens: TokenStore;
-	proxy: Proxy | undefined;
-	proxyError: string | undefined;
-	authorizationServer: Promise<AuthorizationServer> | undefined;
+	proxy?: Proxy;
+	proxyError?: string;
+	authorizationServer?: Promise<AuthorizationServer>;
+	signIn?: SignIn;
+	activeCount: number;
 };
-
-type SignIn = {
-	controller: AbortController;
-	done: Promise<void>;
-};
-
-class AppError extends Error {
-	constructor(message: string, options?: ErrorOptions) {
-		super(message, options);
-		this.name = "AppError";
-	}
-}
-
-/** Cloudflare の手順に合わせ、ブラウザーでのログインを待つのは 5 分まで */
+class AppError extends Error {}
 const SIGN_IN_TIMEOUT_MS = 5 * 60_000;
 
 export class App {
 	readonly #ports: AppPorts;
-	#session: Session | undefined;
+	readonly #sessions = new Map<string, Session>();
+	readonly #sessionErrors = new Map<string, { name: string; message: string }>();
+	readonly #configs = new Map<string, ServerConfig>();
 	#setupError: string | undefined;
-	#activeCount = 0;
-	#signIn: SignIn | undefined;
 	#reloading: Promise<void> = Promise.resolve();
 	#shownStatus: Status | undefined;
-
 	constructor(ports: AppPorts) {
 		this.#ports = ports;
 	}
-
-	/** 設定を読み直してプロキシを作り直す。設定の変更が続いても順に1つずつ処理する */
 	async reload(): Promise<void> {
 		this.#reloading = this.#reloading.then(async () => await this.#reload());
 		await this.#reloading;
 	}
-
 	async stop(): Promise<void> {
 		await this.#reloading;
-		await this.#cancelSignIn();
-		await this.#closeSession();
+		for (const id of this.#sessions.keys()) await this.#stopSession(id);
 	}
-
 	get status(): Status {
+		if (this.#setupError !== undefined) return { kind: "error", message: this.#setupError };
+		const sessions = [...this.#sessions.values()];
+		const startupError = this.#sessionErrors.values().next().value;
+		if (startupError !== undefined)
+			return { kind: "error", message: `${startupError.name}: ${startupError.message}` };
+		const failed = sessions.find((s) => s.proxyError !== undefined);
+		if (failed !== undefined)
+			return {
+				kind: "error",
+				message: `${failed.settings.name}: ${failed.proxyError ?? "Proxy startup failed."}`,
+			};
+		if (sessions.some((s) => s.tokens.authState === "reauth-required"))
+			return { kind: "reauth-required" };
+		if (sessions.length === 0 || sessions.some((s) => s.tokens.authState === "signed-out"))
+			return { kind: "signed-out" };
 		return deriveStatus({
-			error: this.#setupError ?? this.#session?.proxyError,
-			auth: this.#session?.tokens.authState ?? "signed-out",
-			activeCount: this.#activeCount,
+			error: undefined,
+			auth: "signed-in",
+			activeCount: sessions.reduce((n, s) => n + s.activeCount, 0),
 		});
 	}
-
-	/** 失敗は通知でも知らせる。ステータスバーから実行したとき、Orca は例外の理由を表示しないため */
-	async signIn(): Promise<string> {
-		await this.#cancelSignIn();
-
+	async signIn(serverId?: string): Promise<string> {
+		const session = this.#select(serverId);
+		await this.#cancelSignIn(session);
 		const controller = new AbortController();
 		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(SIGN_IN_TIMEOUT_MS)]);
 		const { promise: done, resolve: finish } = Promise.withResolvers<void>();
-		this.#signIn = { controller, done };
-
+		session.signIn = { controller, done };
 		try {
-			const { completion } = await this.#beginSignIn(this.#requireSession(), signal);
+			const { completion } = await this.#beginSignIn(session, signal);
 			completion.then(finish, (error: unknown) => {
-				this.#reportSignInFailure(error, controller.signal);
+				this.#reportSignInFailure(error, controller.signal, session);
 				finish();
 			});
 		} catch (error) {
-			this.#reportSignInFailure(error, controller.signal);
+			this.#reportSignInFailure(error, controller.signal, session);
 			finish();
 			throw error;
 		}
-
-		return "Opened the browser to sign in to Cloudflare Access.";
+		return session.settings.id === "legacy-default"
+			? "Opened the browser to sign in to Cloudflare Access."
+			: `Opened the browser to sign in to Cloudflare Access for ${session.settings.name}.`;
 	}
-
-	async signOut(): Promise<string> {
-		await this.#cancelSignIn();
-		await clearCredentials(this.#ports.secrets);
-		await this.reload();
-
-		return "Signed out of Cloudflare Access.";
+	async signOut(serverId?: string): Promise<string> {
+		const session = this.#select(serverId);
+		await this.#cancelSignIn(session);
+		await session.tokens.signOut();
+		this.#render();
+		return `Signed out of ${session.settings.name}.`;
 	}
-
 	describe(): string {
 		const lines = [describeStatus(this.status)];
-		const session = this.#session;
-		if (session !== undefined) {
+		for (const s of this.#sessions.values())
 			lines.push(
-				`Upstream: ${session.settings.upstreamUrl.origin}`,
-				`Local proxy: ws://127.0.0.1:${session.settings.localPort}`,
+				`${s.settings.name} [${s.settings.id}]: ${s.tokens.authState}${s.proxyError !== undefined ? `; error: ${s.proxyError}` : `; ${s.activeCount} relaying`}`,
+				`Upstream: ${s.settings.upstreamUrl.origin}`,
+				`Local proxy: ws://127.0.0.1:${s.settings.localPort}`,
 			);
-			const expiresAt = session.tokens.accessTokenExpiresAt;
-			if (expiresAt !== undefined) {
-				lines.push(`Access token expires: ${new Date(expiresAt).toISOString()}`);
-			}
-		}
-
+		for (const [id, failure] of this.#sessionErrors)
+			lines.push(`${failure.name} [${id}]: error: ${failure.message}`);
 		return lines.join("\n");
 	}
-
-	async runStatusBarAction(): Promise<string> {
-		return needsSignIn(this.status) ? await this.signIn() : this.describe();
+	showServerStatus(serverId: string): string {
+		const failure = this.#sessionErrors.get(serverId);
+		if (failure !== undefined) return `${failure.name} [${serverId}]: error: ${failure.message}`;
+		const s = this.#select(serverId);
+		return `${s.settings.name} [${serverId}]: ${s.proxyError !== undefined ? `error: ${s.proxyError}` : s.tokens.authState}; ${s.activeCount} relaying\nUpstream: ${s.settings.upstreamUrl.origin}\nLocal proxy: ws://127.0.0.1:${s.settings.localPort}`;
 	}
-
-	async #reload(): Promise<void> {
-		await this.#cancelSignIn();
-		await this.#closeSession();
-		this.#setupError = undefined;
-
+	async retryServer(serverId: string): Promise<string> {
+		const config = this.#configs.get(serverId);
+		if (config === undefined) throw new AppError(`No server is configured with ID ${serverId}.`);
+		await this.#stopSession(serverId);
+		this.#sessionErrors.delete(serverId);
 		try {
-			const settings = parseSettings(await this.#ports.readSettings());
-			this.#session = await this.#openSession(settings);
+			this.#sessions.set(serverId, await this.#openSession(config, false));
+		} catch (error) {
+			this.#sessionErrors.set(serverId, { name: config.name, message: errorMessage(error) });
+		}
+		this.#render();
+		return this.showServerStatus(serverId);
+	}
+	listServers(): {
+		servers: {
+			id: string;
+			name: string;
+			upstream: string;
+			localPort: number;
+			auth: string;
+			activeCount: number;
+			error?: string;
+		}[];
+	} {
+		const active = [...this.#sessions.values()].map((s) => {
+			const server: {
+				id: string;
+				name: string;
+				upstream: string;
+				localPort: number;
+				auth: string;
+				activeCount: number;
+				error?: string;
+			} = {
+				id: s.settings.id,
+				name: s.settings.name,
+				upstream: s.settings.upstreamUrl.origin,
+				localPort: s.settings.localPort,
+				auth: s.tokens.authState,
+				activeCount: s.activeCount,
+			};
+			if (s.proxyError !== undefined) server.error = s.proxyError;
+			return server;
+		});
+		return {
+			servers: [
+				...active,
+				...[...this.#sessionErrors].map(([id, e]) => ({
+					id,
+					name: e.name,
+					upstream: "",
+					localPort: 0,
+					auth: "error",
+					activeCount: 0,
+					error: e.message,
+				})),
+			],
+		};
+	}
+	async runStatusBarAction(): Promise<string> {
+		return this.#sessions.size === 1 && needsSignIn(this.status)
+			? await this.signIn()
+			: this.describe();
+	}
+	async #reload(): Promise<void> {
+		try {
+			const raw = await this.#ports.readSettings();
+			const parsed = parseSettings(raw);
+			this.#setupError = undefined;
+			const wanted = new Map(parsed.servers.map((s) => [s.id, s]));
+			this.#configs.clear();
+			for (const config of parsed.servers) this.#configs.set(config.id, config);
+			for (const id of this.#sessionErrors.keys())
+				if (!wanted.has(id)) this.#sessionErrors.delete(id);
+			let legacyMatchId: string | undefined;
+			if (
+				typeof raw["upstreamUrl"] === "string" &&
+				typeof raw["localPort"] === "number" &&
+				typeof raw["callbackPort"] === "number"
+			) {
+				try {
+					const oldOrigin = new URL(raw["upstreamUrl"]).origin;
+					const matches = parsed.servers.filter(
+						(s) =>
+							s.upstreamUrl.origin === oldOrigin &&
+							s.localPort === raw["localPort"] &&
+							s.callbackPort === raw["callbackPort"],
+					);
+					if (matches.length === 1 && matches[0]?.id !== "legacy-default")
+						legacyMatchId = matches[0]?.id;
+				} catch {
+					// Malformed unused legacy values must not invalidate a valid serversJson list.
+				}
+			}
+			for (const [id, current] of this.#sessions)
+				if (!wanted.has(id) || !sameRuntimeConfig(current.settings, wanted.get(id)!))
+					await this.#stopSession(id);
+			for (const config of parsed.servers) {
+				const current = this.#sessions.get(config.id);
+				if (current !== undefined && sameRuntimeConfig(current.settings, config))
+					current.settings = config;
+			}
+			for (const config of parsed.servers) {
+				if (this.#sessions.has(config.id)) continue;
+				try {
+					this.#sessions.set(
+						config.id,
+						await this.#openSession(config, config.id === legacyMatchId),
+					);
+					this.#sessionErrors.delete(config.id);
+				} catch (error) {
+					const message = errorMessage(error);
+					this.#sessionErrors.set(config.id, { name: config.name, message });
+					this.#ports.log(`${config.name}: could not initialize server session: ${message}`);
+				}
+			}
 		} catch (error) {
 			this.#setupError = errorMessage(error);
-			this.#ports.log(`Setup failed: ${this.#setupError}`);
+			this.#ports.log(`Configuration rejected; active sessions kept: ${this.#setupError}`);
 		}
 		this.#render();
 	}
-
-	async #openSession(settings: Settings): Promise<Session> {
+	async #openSession(settings: ServerConfig, migrateLegacy: boolean): Promise<Session> {
+		let session: Session | undefined;
 		const tokens = await TokenStore.load({
 			upstreamUrl: settings.upstreamUrl,
+			serverId: settings.id,
+			migrateLegacy,
 			secrets: this.#ports.secrets,
 			now: this.#ports.now,
 			onChange: () => this.#render(),
 			refresh: async ({ clientId, refreshToken }) => {
-				try {
-					const tokenSet = await refreshAccessToken({
-						server: await this.#authorizationServer(session),
-						clientId,
-						refreshToken,
-						fetch: this.#ports.fetch,
-					});
-					this.#ports.log("Refreshed the access token");
-					return tokenSet;
-				} catch (error) {
-					this.#ports.log(`Refreshing the access token failed: ${errorMessage(error)}`);
-					throw error;
-				}
+				if (session === undefined) throw new AppError("Server session is not initialized.");
+				return await refreshAccessToken({
+					server: await this.#authorizationServer(session),
+					clientId,
+					refreshToken,
+					fetch: this.#ports.fetch,
+					diagnose: (stage, error) => {
+						if (session !== undefined) this.#reportNetworkFailure(session, stage, error);
+					},
+				});
 			},
 		});
-		const session: Session = {
-			settings,
-			tokens,
-			proxy: undefined,
-			proxyError: undefined,
-			authorizationServer: undefined,
-		};
-
+		const currentSession: Session = { settings, tokens, activeCount: 0 };
+		session = currentSession;
 		try {
-			session.proxy = await startProxy({
+			currentSession.proxy = await startProxy({
 				port: settings.localPort,
 				upstreamUrl: settings.upstreamUrl,
-				getAccessToken: async () => await tokens.getAccessToken(),
-				onUpstreamUnauthorized: () => tokens.invalidateAccessToken(),
+				getAccessToken: async () => await currentSession.tokens.getAccessToken(),
+				onUpstreamUnauthorized: () => currentSession.tokens.invalidateAccessToken(),
 				onActiveCountChange: (count) => {
-					this.#activeCount = count;
+					currentSession.activeCount = count;
 					this.#render();
 				},
 				log: this.#ports.log,
 			});
 		} catch (error) {
-			session.proxyError = errorMessage(error);
-			this.#ports.log(session.proxyError);
+			currentSession.proxyError = errorMessage(error);
+			this.#ports.log(`${settings.name}: ${currentSession.proxyError}`);
 		}
-
-		return session;
+		return currentSession;
 	}
-
-	async #closeSession(): Promise<void> {
-		const session = this.#session;
-		this.#session = undefined;
-		this.#activeCount = 0;
-		await session?.proxy?.close();
+	async #stopSession(id: string): Promise<void> {
+		const session = this.#sessions.get(id);
+		if (!session) return;
+		await this.#cancelSignIn(session);
+		this.#sessions.delete(id);
+		await session.proxy?.close();
 	}
-
-	#requireSession(): Session {
-		if (this.#session === undefined) {
-			throw new AppError(this.#setupError ?? "The plugin is not ready.");
+	#select(id?: string): Session {
+		if (id !== undefined) {
+			const s = this.#sessions.get(id);
+			if (s !== undefined) return s;
+			const failure = this.#sessionErrors.get(id);
+			if (failure !== undefined) throw new AppError(`${failure.name}: ${failure.message}`);
+			throw new AppError(`No server is configured with ID ${id}.`);
 		}
-
-		return this.#session;
+		if (this.#sessions.size === 1) {
+			const session = this.#sessions.values().next().value;
+			if (session !== undefined) return session;
+		}
+		if (this.#sessions.size === 0)
+			throw new AppError(this.#setupError ?? "No servers are configured.");
+		throw new AppError("Specify a server ID because multiple servers are configured.");
 	}
-
-	/**
-	 * 認可 URL をブラウザーで開くまでを行う。コールバックを待って保存するまでの Promise はオブジェクトに包んで返す。
-	 * そのまま返すと async 関数の戻り値として平坦化され、ブラウザーでのログインが済むまで呼び出し側が待たされる
-	 */
 	async #beginSignIn(
 		session: Session,
 		signal: AbortSignal,
 	): Promise<{ completion: Promise<void> }> {
 		const { settings, tokens } = session;
-		const server = await this.#authorizationServer(session);
-		const client = await this.#registeredClient(session, server);
+		const server = await this.#authorizationServer(session, signal);
+		const client = await this.#registeredClient(session, server, signal);
 		const pkce = createPkce(this.#ports.randomBytes);
 		const state = createState(this.#ports.randomBytes);
 		signal.throwIfAborted();
-
 		const callback = await startCallbackServer({ port: settings.callbackPort, state, signal });
 		try {
 			await this.#ports.openBrowser(
@@ -251,8 +345,7 @@ export class App {
 			await callback.close();
 			throw error;
 		}
-
-		const complete = async (): Promise<void> => {
+		const completion = (async () => {
 			try {
 				const code = await callback.code;
 				const tokenSet = await exchangeAuthorizationCode({
@@ -262,42 +355,41 @@ export class App {
 					verifier: pkce.verifier,
 					redirectUri: client.redirectUri,
 					fetch: this.#ports.fetch,
+					diagnose: (stage, error) => this.#reportNetworkFailure(session, stage, error),
+					signal,
 				});
 				await tokens.completeSignIn({ client, tokens: tokenSet });
-				this.#ports.log("Signed in");
+				this.#ports.log(`Signed in to ${settings.name}`);
 			} finally {
 				await callback.close();
 			}
-		};
-
-		return { completion: complete() };
+		})();
+		return { completion };
 	}
-
 	async #registeredClient(
 		session: Session,
 		server: AuthorizationServer,
+		signal?: AbortSignal,
 	): Promise<RegisteredClient> {
 		const redirectUri = callbackRedirectUri(session.settings.callbackPort);
 		const registered = session.tokens.registeredClient;
-		if (registered?.redirectUri === redirectUri) {
-			return registered;
-		}
-
+		if (registered?.redirectUri === redirectUri) return registered;
 		const clientId = await registerClient({
 			server,
 			redirectUri,
 			resource: session.settings.upstreamUrl,
 			fetch: this.#ports.fetch,
+			diagnose: (stage, error) => this.#reportNetworkFailure(session, stage, error),
+			signal,
 		});
-		this.#ports.log("Registered an OAuth client");
-
 		return { clientId, redirectUri };
 	}
-
-	async #authorizationServer(session: Session): Promise<AuthorizationServer> {
+	async #authorizationServer(session: Session, signal?: AbortSignal): Promise<AuthorizationServer> {
 		session.authorizationServer ??= discoverAuthorizationServer({
 			resource: session.settings.upstreamUrl,
 			fetch: this.#ports.fetch,
+			diagnose: (stage, error) => this.#reportNetworkFailure(session, stage, error),
+			signal,
 		});
 		try {
 			return await session.authorizationServer;
@@ -306,48 +398,56 @@ export class App {
 			throw error;
 		}
 	}
-
-	async #cancelSignIn(): Promise<void> {
-		const signIn = this.#signIn;
-		this.#signIn = undefined;
+	async #cancelSignIn(session: Session): Promise<void> {
+		const signIn = session.signIn;
+		session.signIn = undefined;
 		signIn?.controller.abort();
 		await signIn?.done;
 	}
-
-	#reportSignInFailure(error: unknown, superseded: AbortSignal): void {
-		this.#ports.log(`Sign-in failed: ${errorMessage(error)}`);
-		if (superseded.aborted) {
-			return;
-		}
-		this.#notify("Cloudflare Access sign-in failed", errorMessage(error));
+	#reportSignInFailure(error: unknown, signal: AbortSignal, session: Session): void {
+		this.#ports.log(`${session.settings.name} sign-in failed: ${errorMessage(error)}`);
+		if (!signal.aborted)
+			this.#notify(
+				"Cloudflare Access sign-in failed",
+				`${session.settings.name}: ${errorMessage(error)}`,
+			);
 	}
-
+	#reportNetworkFailure(session: Session, stage: string, error: unknown): void {
+		this.#ports.log(
+			`${session.settings.name} [${session.settings.id}] OAuth ${stage} failure: ${formatNetworkFailure(error)}`,
+		);
+	}
 	#render(): void {
 		const status = this.status;
-		const previous = this.#shownStatus;
-		if (previous !== undefined && JSON.stringify(previous) === JSON.stringify(status)) {
+		if (
+			this.#shownStatus !== undefined &&
+			JSON.stringify(this.#shownStatus) === JSON.stringify(status)
+		)
 			return;
-		}
+		const previous = this.#shownStatus;
 		this.#shownStatus = status;
-
-		if (status.kind === "reauth-required" && previous?.kind !== "reauth-required") {
+		if (status.kind === "reauth-required" && previous?.kind !== "reauth-required")
 			this.#notify(
 				"Cloudflare Access: sign in again",
-				"The session expired. Click the status bar item to sign in.",
+				"A server session expired. Open the Cloudflare Access Servers panel to sign in again.",
 			);
-		}
-		this.#ports.updateStatusBar(toStatusBarView(status)).catch((error: unknown) => {
-			this.#ports.log(`Updating the status bar failed: ${errorMessage(error)}`);
-		});
+		this.#ports
+			.updateStatusBar(toStatusBarView(status))
+			.catch((e: unknown) => this.#ports.log(`Updating the status bar failed: ${errorMessage(e)}`));
 	}
-
 	#notify(title: string, body: string): void {
-		this.#ports.notify(title, body).catch((error: unknown) => {
-			this.#ports.log(`Showing a notification failed: ${errorMessage(error)}`);
-		});
+		this.#ports
+			.notify(title, body)
+			.catch((e: unknown) => this.#ports.log(`Showing a notification failed: ${errorMessage(e)}`));
 	}
 }
-
+function sameRuntimeConfig(a: ServerConfig, b: ServerConfig): boolean {
+	return (
+		a.upstreamUrl.origin === b.upstreamUrl.origin &&
+		a.localPort === b.localPort &&
+		a.callbackPort === b.callbackPort
+	);
+}
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }

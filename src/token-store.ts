@@ -38,13 +38,12 @@ class TokenStoreError extends Error {
 	}
 }
 
-const CREDENTIALS_KEY = "credentials";
+const LEGACY_CREDENTIALS_KEY = "credentials";
+function credentialsKey(serverId: string): string {
+	return serverId === "legacy-default" ? LEGACY_CREDENTIALS_KEY : `credentials:${serverId}`;
+}
 /** 寿命ぎりぎりのトークンで upgrade すると Access に届く前に切れうるので、残り 60 秒で更新する */
 const REFRESH_MARGIN_MS = 60_000;
-
-export async function clearCredentials(secrets: SecretsPort): Promise<void> {
-	await secrets.delete(CREDENTIALS_KEY);
-}
 
 export class TokenStore {
 	readonly #upstreamUrl: string;
@@ -52,6 +51,8 @@ export class TokenStore {
 	readonly #refresh: RefreshTokens;
 	readonly #now: () => number;
 	readonly #onChange: () => void;
+	readonly #credentialsKey: string;
+	#clearLegacyOnSignOut: boolean;
 	#credentials: Credentials | undefined;
 	#accessToken: AccessToken | undefined;
 	#refreshing: Promise<string> | undefined;
@@ -63,24 +64,51 @@ export class TokenStore {
 		now: () => number;
 		onChange: () => void;
 		credentials: Credentials | undefined;
+		credentialsKey: string;
+		clearLegacyOnSignOut: boolean;
 	}) {
 		this.#upstreamUrl = options.upstreamUrl;
 		this.#secrets = options.secrets;
 		this.#refresh = options.refresh;
 		this.#now = options.now;
 		this.#onChange = options.onChange;
+		this.#credentialsKey = options.credentialsKey;
+		this.#clearLegacyOnSignOut = options.clearLegacyOnSignOut;
 		this.#credentials = options.credentials;
 	}
 
 	static async load(options: {
 		upstreamUrl: URL;
+		serverId?: string;
+		migrateLegacy?: boolean;
 		secrets: SecretsPort;
 		refresh: RefreshTokens;
 		now: () => number;
 		onChange: () => void;
 	}): Promise<TokenStore> {
 		const upstreamUrl = options.upstreamUrl.origin;
-		const stored = await options.secrets.get(CREDENTIALS_KEY);
+		const key = credentialsKey(options.serverId ?? "legacy-default");
+		let stored = await options.secrets.get(key);
+		let clearLegacyOnSignOut = false;
+		if (stored == null && key !== LEGACY_CREDENTIALS_KEY && (options.migrateLegacy ?? false)) {
+			const legacy = await options.secrets.get(LEGACY_CREDENTIALS_KEY);
+			if (legacy != null && parseCredentials(legacy).upstreamUrl === upstreamUrl) {
+				await options.secrets.set(key, legacy);
+				stored = await options.secrets.get(key);
+				if (stored !== legacy)
+					throw new TokenStoreError(
+						"Could not verify migrated credentials; the original credentials were retained.",
+					);
+				clearLegacyOnSignOut = true;
+			}
+		} else if (
+			stored != null &&
+			key !== LEGACY_CREDENTIALS_KEY &&
+			(options.migrateLegacy ?? false)
+		) {
+			const legacy = await options.secrets.get(LEGACY_CREDENTIALS_KEY);
+			clearLegacyOnSignOut = legacy === stored;
+		}
 		const credentials = stored == null ? undefined : parseCredentials(stored);
 
 		return new TokenStore({
@@ -88,6 +116,8 @@ export class TokenStore {
 			upstreamUrl,
 			// 別のチームやアプリに登録したクライアントは使えないので、上流が変わったら未ログインとして扱う
 			credentials: credentials?.upstreamUrl === upstreamUrl ? credentials : undefined,
+			credentialsKey: key,
+			clearLegacyOnSignOut,
 		});
 	}
 
@@ -130,6 +160,18 @@ export class TokenStore {
 			refreshToken: tokens.refreshToken,
 		});
 		this.#accessToken = this.#toAccessToken(tokens);
+		this.#onChange();
+	}
+
+	async signOut(): Promise<void> {
+		await this.#refreshing?.catch(() => undefined);
+		this.#accessToken = undefined;
+		this.#credentials = undefined;
+		await this.#secrets.delete(this.#credentialsKey);
+		if (this.#clearLegacyOnSignOut) {
+			await this.#secrets.delete(LEGACY_CREDENTIALS_KEY);
+			this.#clearLegacyOnSignOut = false;
+		}
 		this.#onChange();
 	}
 
@@ -187,7 +229,7 @@ export class TokenStore {
 	}
 
 	async #save(credentials: Credentials): Promise<void> {
-		await this.#secrets.set(CREDENTIALS_KEY, JSON.stringify(credentials));
+		await this.#secrets.set(this.#credentialsKey, JSON.stringify(credentials));
 		this.#credentials = credentials;
 	}
 }

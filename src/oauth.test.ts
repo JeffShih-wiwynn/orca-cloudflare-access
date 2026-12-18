@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import { formatNetworkFailure } from "./network-diagnostics";
 import {
 	buildAuthorizationUrl,
 	createPkce,
@@ -106,6 +107,86 @@ describe("discoverAuthorizationServer", () => {
 		await expect(discoverAuthorizationServer({ resource: RESOURCE, fetch })).rejects.toThrow(
 			OAuthError,
 		);
+	});
+
+	it("接続例外を失敗段階と cause を含む診断 callback に渡す", async () => {
+		const cause = Object.assign(new Error("getaddrinfo ENOTFOUND server-b.example.com"), {
+			code: "ENOTFOUND",
+			syscall: "getaddrinfo",
+			hostname: "server-b.example.com",
+		});
+		const failure = Object.assign(new TypeError("fetch failed"), { cause });
+		const diagnose = vi.fn();
+		const fetch: Fetch = async () => {
+			throw failure;
+		};
+
+		await expect(
+			discoverAuthorizationServer({ resource: RESOURCE, fetch, diagnose }),
+		).rejects.toThrow("during resource challenge");
+		expect(diagnose).toHaveBeenCalledWith("resource challenge", failure);
+		expect(formatNetworkFailure(failure)).toContain("code=ENOTFOUND");
+		expect(formatNetworkFailure(failure)).toContain("hostname=server-b.example.com");
+	});
+
+	it("信号をリクエストへ渡し、中断されたネットワーク要求を診断する", async () => {
+		const controller = new AbortController();
+		const diagnose = vi.fn();
+		const fetch: Fetch = async (_input, init) => {
+			expect(init?.signal).toBe(controller.signal);
+			return await new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener(
+					"abort",
+					() => reject(new DOMException("aborted", "AbortError")),
+					{ once: true },
+				);
+			});
+		};
+		const pending = discoverAuthorizationServer({
+			resource: RESOURCE,
+			fetch,
+			diagnose,
+			signal: controller.signal,
+		});
+
+		controller.abort(new DOMException("Sign-in timed out.", "TimeoutError"));
+		await expect(pending).rejects.toThrow("during resource challenge");
+		expect(diagnose).toHaveBeenCalledWith("resource challenge", expect.any(DOMException));
+	});
+});
+
+describe("formatNetworkFailure", () => {
+	it("redacts authorization data, URL query values, and JWT-shaped credentials", () => {
+		const error = new Error(
+			"Bearer oauth:private access_token=secret https://id.example/callback?code=authorization-code-value eyJabcdefghijk.abcdefghijk.abcdefghijk",
+		);
+		const formatted = formatNetworkFailure(error);
+
+		expect(formatted).not.toContain("oauth:private");
+		expect(formatted).not.toContain("secret");
+		expect(formatted).not.toContain("authorization-code-value");
+		expect(formatted).not.toContain("eyJabcdefghijk");
+		expect(formatted).toContain("[redacted]");
+	});
+
+	it("includes nested and aggregate socket errors", () => {
+		const ipv4 = Object.assign(new Error("connect ECONNREFUSED 192.0.2.10"), {
+			code: "ECONNREFUSED",
+			address: "192.0.2.10",
+		});
+		const ipv6 = Object.assign(new Error("connect ETIMEDOUT 2001:db8::1"), {
+			code: "ETIMEDOUT",
+			address: "2001:db8::1",
+		});
+		const failure = Object.assign(new TypeError("fetch failed"), {
+			cause: new AggregateError([ipv4, ipv6], "all addresses failed"),
+		});
+		const formatted = formatNetworkFailure(failure);
+
+		expect(formatted).toContain("code=ECONNREFUSED");
+		expect(formatted).toContain("code=ETIMEDOUT");
+		expect(formatted).toContain("address=192.0.2.10");
+		expect(formatted).toContain("address=2001:db8::1");
 	});
 });
 
