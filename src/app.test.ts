@@ -21,15 +21,15 @@ describe("App", () => {
 		}
 	});
 
-	it("上流が未設定ならエラーを表示し、ログインを拒否する", async () => {
+	it("サーバーが未設定なら接続数はゼロで、ログインを拒否する", async () => {
 		const { app, statusBar } = await setup(apps, { settings: { localPort: 1, callbackPort: 2 } });
 
-		expect(app.status).toEqual({
-			kind: "error",
-			message: "Set Upstream URL in the plugin settings.",
+		expect(statusBar.at(-1)).toMatchObject({
+			text: "0 servers connected",
+			tone: "neutral",
+			tooltip: "No servers configured",
 		});
-		expect(statusBar.at(-1)).toMatchObject({ text: "Access: error", tone: "danger" });
-		await expect(app.signIn()).rejects.toThrow("Set Upstream URL");
+		await expect(app.signIn()).rejects.toThrow("No servers are configured");
 	});
 
 	it("ブラウザーでのログインを経て待機中になり、再ログインでは登録済みのクライアントを使い回す", async () => {
@@ -46,7 +46,10 @@ describe("App", () => {
 		expect(cloudflare.codes).toEqual(["code-1", "code-1"]);
 		expect(opened).toHaveLength(2);
 		expect(opened[0]?.searchParams.get("resource")).toBe(UPSTREAM);
-		expect(statusBar.at(-1)).toMatchObject({ text: "Access: ready" });
+		expect(statusBar.at(-1)).toMatchObject({
+			text: "0 servers connected",
+			tooltip: "Waiting for Orca: Default server",
+		});
 		expect(JSON.parse(secrets.get("credentials") ?? "")).toMatchObject({
 			upstreamUrl: UPSTREAM,
 			clientId: "client-1",

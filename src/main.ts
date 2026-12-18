@@ -5,14 +5,21 @@ import type { OrcaWorkerApi } from "orca/worker";
 import { App } from "./app";
 import { createBrowserOpener } from "./browser";
 import { isRecord, readString } from "./json";
+import { createSettingsEditor } from "./settings";
 
 const STATUS_BAR_ITEM_ID = "status";
 
 let app: App | undefined;
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+	// Older installs may have saved only the URL and relied on the manifest's port defaults.
+	const readSettings = async () => ({
+		localPort: 16768,
+		callbackPort: 16769,
+		...(await orca.settings.get()),
+	});
 	const created = new App({
-		readSettings: async () => await orca.settings.get(),
+		readSettings,
 		secrets: orca.secrets,
 		updateStatusBar: async (view) => {
 			await orca.host.call("statusBar.update", { id: STATUS_BAR_ITEM_ID, ...view });
@@ -28,10 +35,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 	});
 	app = created;
 
-	orca.commands.register("signIn", async () => await created.signIn());
-	orca.commands.register("signOut", async () => await created.signOut());
-	orca.commands.register("showStatus", () => created.describe());
 	orca.panels.handle("servers.list", () => created.listServers());
+	const settingsEditor = createSettingsEditor(readSettings, async (json) => {
+		await orca.settings.set("serversJson", json);
+		await created.reload();
+	});
+	orca.panels.handle("servers.config", settingsEditor.read);
+	orca.panels.handle("servers.save", settingsEditor.save);
 	orca.panels.handle("servers.action", async (input) => {
 		if (!isRecord(input)) throw new Error("Server action input must be an object.");
 		const serverId = readString(input, "serverId");
@@ -50,7 +60,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 				throw new Error("Unknown server action.");
 		}
 	});
-	orca.commands.register("statusBarAction", async () => await created.runStatusBarAction());
 	orca.settings.onDidChange(() => {
 		void created.reload();
 	});

@@ -4,49 +4,48 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<title>Cloudflare Access Servers</title>
-		<style>
-			body {
-				font:
-					13px system-ui,
-					sans-serif;
-				margin: 16px;
-				color: var(--orca-foreground, inherit);
-			}
-			#servers {
-				display: grid;
-				gap: 12px;
-			}
-			article {
-				border: 1px solid var(--orca-border, #8885);
-				border-radius: 8px;
-				padding: 12px;
-			}
-			h2 {
-				margin: 0 0 6px;
-				font-size: 15px;
-			}
-			p {
-				margin: 4px 0;
-				overflow-wrap: anywhere;
-			}
-			.actions {
-				display: flex;
-				gap: 8px;
-				margin-top: 10px;
-			}
-			button {
-				padding: 5px 9px;
-				cursor: pointer;
-			}
-			#message {
-				min-height: 1.5em;
-			}
-		</style>
+		<link rel="stylesheet" href="./panel.css" />
 	</head>
 	<body>
-		<h1>Remote servers</h1>
-		<p id="message" role="status"></p>
-		<section id="servers" aria-live="polite"></section>
+		<main>
+			<header>
+				<p class="eyebrow">Cloudflare Access</p>
+				<h1>Remote servers</h1>
+				<nav aria-label="Server views">
+					<button type="button" id="status-view" aria-current="page">Status</button>
+					<button type="button" id="settings-view">Settings</button>
+				</nav>
+			</header>
+			<section id="status" aria-label="Server status">
+				<div class="toolbar">
+					<h2>Connections</h2>
+					<button type="button" id="refresh">Refresh status</button>
+				</div>
+				<p id="status-message" class="message" role="status"></p>
+				<div id="servers" class="cards"></div>
+			</section>
+			<section id="settings" aria-label="Server settings" hidden>
+				<div class="toolbar">
+					<h2>Server settings</h2>
+					<button type="button" id="add">+ Add server</button>
+				</div>
+				<p id="config-message" class="message" role="status"></p>
+				<form id="config-form">
+					<fieldset id="config-fields">
+						<div id="editor" class="cards"></div>
+						<details class="advanced">
+							<summary>Advanced · JSON preview</summary>
+							<p class="muted">Updates as you edit. Select Save changes to apply your draft.</p>
+							<pre id="json-preview" tabindex="0"></pre>
+						</details>
+						<div class="actions">
+							<button type="submit" id="save" class="primary" disabled>Save changes</button>
+							<button type="button" id="reload-config">Reload saved settings</button>
+						</div>
+					</fieldset>
+				</form>
+			</section>
+		</main>
 		<script type="module" src="./panel.js"></script>
 	</body>
 </html>

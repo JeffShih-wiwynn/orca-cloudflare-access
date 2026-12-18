@@ -17,24 +17,6 @@
 	"pluginApi": 1,
 	"main": "src/main.ts",
 	"contributes": {
-		"commands": [
-			{
-				"id": "signIn",
-				"title": "Cloudflare Access: Sign in"
-			},
-			{
-				"id": "signOut",
-				"title": "Cloudflare Access: Sign out"
-			},
-			{
-				"id": "showStatus",
-				"title": "Cloudflare Access: Show status"
-			},
-			{
-				"id": "statusBarAction",
-				"title": "Cloudflare Access: Sign in or show status"
-			}
-		],
 		"panels": [
 			{
 				"id": "servers",
@@ -47,43 +29,7 @@
 			{
 				"id": "status",
 				"text": "Cloudflare Access",
-				"icon": "cloud",
-				"command": "statusBarAction"
-			}
-		],
-		"settings": [
-			{
-				"key": "serversJson",
-				"title": "Servers (JSON)",
-				"description": "JSON array of servers. Each entry requires id, upstreamUrl, localPort, and callbackPort; name is optional.",
-				"type": "string",
-				"multiline": true,
-				"placeholder": "[{\"id\":\"server-a\",\"name\":\"Server A\",\"upstreamUrl\":\"https://orca.example.com\",\"localPort\":16768,\"callbackPort\":16769}]"
-			},
-			{
-				"key": "upstreamUrl",
-				"title": "Upstream URL",
-				"description": "Origin of the Orca server published behind Cloudflare Access.",
-				"type": "string",
-				"placeholder": "https://orca.example.com"
-			},
-			{
-				"key": "localPort",
-				"title": "Local proxy port",
-				"description": "Port the proxy listens on at 127.0.0.1. Match the port in the server's --pairing-address.",
-				"type": "integer",
-				"default": 16768,
-				"minimum": 1,
-				"maximum": 65535
-			},
-			{
-				"key": "callbackPort",
-				"title": "OAuth callback port",
-				"description": "Port that receives the sign-in redirect at http://127.0.0.1:<port>/callback.",
-				"type": "integer",
-				"default": 16769,
-				"minimum": 1,
-				"maximum": 65535
+				"icon": "cloud"
 			}
 		]
 	},

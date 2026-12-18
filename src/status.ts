@@ -38,64 +38,58 @@ export function deriveStatus({
 	}
 }
 
-export function needsSignIn(status: Status): boolean {
-	return status.kind === "signed-out" || status.kind === "reauth-required";
+type ServerStatus = {
+	name: string;
+	auth: string;
+	activeCount: number;
+	error?: string;
+};
+
+export function toStatusBarView(servers: ServerStatus[], hasSettingsError: boolean): StatusBarView {
+	const connected = servers.filter((server) => server.activeCount > 0).map((server) => server.name);
+	const proxyErrors = servers
+		.filter((server) => server.error !== undefined)
+		.map((server) => server.name);
+	const signedOut = servers
+		.filter((server) => server.error === undefined && server.auth === "signed-out")
+		.map((server) => server.name);
+	const expired = servers
+		.filter((server) => server.error === undefined && server.auth === "reauth-required")
+		.map((server) => server.name);
+	const waiting = servers
+		.filter(
+			(server) =>
+				server.error === undefined && server.auth === "signed-in" && server.activeCount === 0,
+		)
+		.map((server) => server.name);
+
+	const tooltip: string[] = [];
+	if (connected.length > 0) tooltip.push(`Connected: ${connected.join(", ")}`);
+	if (hasSettingsError) tooltip.push("Check server settings");
+	appendNames(tooltip, "Proxy error", proxyErrors);
+	appendNames(tooltip, "Sign-in needed", signedOut);
+	appendNames(tooltip, "Sign in again", expired);
+	appendNames(tooltip, "Waiting for Orca", waiting);
+	return {
+		text: `${connected.length} ${connected.length === 1 ? "server" : "servers"} connected`,
+		icon: "cloud",
+		tone:
+			hasSettingsError || proxyErrors.length > 0
+				? "danger"
+				: signedOut.length > 0 || expired.length > 0
+					? "warning"
+					: connected.length > 0
+						? "success"
+						: "neutral",
+		tooltip: tooltip.join(" · ") || "No servers configured",
+	};
 }
 
-export function toStatusBarView(status: Status): StatusBarView {
-	switch (status.kind) {
-		case "error":
-			return { text: "Access: error", icon: "error", tone: "danger", tooltip: status.message };
-		case "signed-out":
-			return {
-				text: "Access: signed out",
-				icon: "cloud",
-				tone: "neutral",
-				tooltip: "Click to sign in to Cloudflare Access.",
-			};
-		case "reauth-required":
-			return {
-				text: "Access: sign in again",
-				icon: "warning",
-				tone: "warning",
-				tooltip: "The session expired. Click to sign in again.",
-			};
-		case "relaying":
-			return {
-				text: `Access: ${status.count} relaying`,
-				icon: "cloud",
-				tone: "success",
-				tooltip: `Relaying ${status.count} connection(s).`,
-			};
-		case "idle":
-			return {
-				text: "Access: ready",
-				icon: "cloud",
-				tone: "accent",
-				tooltip: "Signed in. Waiting for Orca to connect.",
-			};
-		default: {
-			const unknown: never = status;
-			throw new Error(`Unknown status: ${JSON.stringify(unknown)}.`);
-		}
-	}
-}
-
-export function describeStatus(status: Status): string {
-	switch (status.kind) {
-		case "error":
-			return `Error: ${status.message}`;
-		case "signed-out":
-			return "Signed out.";
-		case "reauth-required":
-			return "Sign in again: the session expired or was revoked.";
-		case "relaying":
-			return `Relaying ${status.count} connection(s).`;
-		case "idle":
-			return "Signed in, waiting for Orca to connect.";
-		default: {
-			const unknown: never = status;
-			throw new Error(`Unknown status: ${JSON.stringify(unknown)}.`);
-		}
-	}
+function appendNames(tooltip: string[], label: string, names: string[]): void {
+	if (names.length === 0) return;
+	const shown = names
+		.slice(0, 3)
+		.map((name) => (name.length > 24 ? `${name.slice(0, 23)}…` : name));
+	if (names.length > shown.length) shown.push(`and ${names.length - shown.length} more`);
+	tooltip.push(`${label}: ${shown.join(", ")}`);
 }

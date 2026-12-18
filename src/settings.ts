@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { isRecord } from "./json";
 
 export type ServerConfig = {
@@ -15,6 +17,14 @@ export class SettingsError extends Error {
 		super(message, options);
 		this.name = "SettingsError";
 	}
+}
+
+export function hasNoServerSettings(raw: Record<string, unknown>): boolean {
+	const upstream = raw["upstreamUrl"];
+	return (
+		(raw["serversJson"] === undefined || raw["serversJson"] === "") &&
+		(upstream === undefined || (typeof upstream === "string" && upstream.trim() === ""))
+	);
 }
 
 /** Legacy scalar settings remain a single server with a stable reserved ID. */
@@ -86,7 +96,7 @@ function parseServer(value: unknown): ServerConfig {
 	if (typeof upstreamValue !== "string" || upstreamValue.trim() === "") {
 		throw new SettingsError(
 			id === "legacy-default"
-				? "Set Upstream URL in the plugin settings."
+				? "Set Upstream URL in the Cloudflare Access Servers panel."
 				: `Set upstreamUrl for server ${id}.`,
 		);
 	}
@@ -122,4 +132,54 @@ function parsePort(value: unknown, id: string, label: string): number {
 		throw new SettingsError(`${label} port for ${id} must be an integer from 1 to 65535.`);
 	}
 	return value;
+}
+
+/** Shares the runtime parser with the panel and serializes saves from multiple open panels. */
+export function createSettingsEditor(
+	readSettings: () => Promise<Record<string, unknown>>,
+	writeServersJson: (json: string) => Promise<void>,
+) {
+	const readConfig = async () => {
+		const raw = await readSettings();
+		const snapshot = JSON.stringify([
+			raw["serversJson"],
+			raw["upstreamUrl"],
+			raw["localPort"],
+			raw["callbackPort"],
+		]);
+		const version = createHash("sha256").update(snapshot).digest("hex");
+		return { raw, version };
+	};
+	const read = async () => {
+		const { raw, version } = await readConfig();
+		const servers = hasNoServerSettings(raw) ? [] : parseSettings(raw).servers;
+		return {
+			version,
+			servers: servers.map((server) => ({ ...server, upstreamUrl: server.upstreamUrl.origin })),
+		};
+	};
+	let saving: Promise<unknown> = Promise.resolve();
+	const save = (input: unknown) => {
+		if (!isRecord(input) || !Array.isArray(input["servers"])) {
+			throw new Error("Expected a list of servers.");
+		}
+		const json = JSON.stringify(input["servers"]);
+		const { servers } = parseSettings({ serversJson: json });
+		const normalized = JSON.stringify(
+			servers.map((server) => ({ ...server, upstreamUrl: server.upstreamUrl.origin })),
+			null,
+			2,
+		);
+		const pending = saving.then(async () => {
+			const { version } = await readConfig();
+			if (version !== input["version"]) {
+				throw new Error("Settings changed elsewhere. Reload saved settings before trying again.");
+			}
+			await writeServersJson(normalized);
+			return null;
+		});
+		saving = pending.catch(() => {});
+		return pending;
+	};
+	return { read, save };
 }

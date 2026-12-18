@@ -13,9 +13,9 @@ import {
 import type { AuthorizationServer, Fetch, RandomBytes } from "./oauth";
 import { startProxy } from "./proxy";
 import type { Proxy } from "./proxy";
-import { parseSettings } from "./settings";
+import { hasNoServerSettings, parseSettings } from "./settings";
 import type { ServerConfig } from "./settings";
-import { deriveStatus, describeStatus, needsSignIn, toStatusBarView } from "./status";
+import { deriveStatus, toStatusBarView } from "./status";
 import type { Status, StatusBarView } from "./status";
 import { TokenStore } from "./token-store";
 import type { RegisteredClient, SecretsPort } from "./token-store";
@@ -51,7 +51,8 @@ export class App {
 	readonly #configs = new Map<string, ServerConfig>();
 	#setupError: string | undefined;
 	#reloading: Promise<void> = Promise.resolve();
-	#shownStatus: Status | undefined;
+	#shownView: StatusBarView | undefined;
+	#wasReauthRequired = false;
 	constructor(ports: AppPorts) {
 		this.#ports = ports;
 	}
@@ -113,18 +114,6 @@ export class App {
 		await session.tokens.signOut();
 		this.#render();
 		return `Signed out of ${session.settings.name}.`;
-	}
-	describe(): string {
-		const lines = [describeStatus(this.status)];
-		for (const s of this.#sessions.values())
-			lines.push(
-				`${s.settings.name} [${s.settings.id}]: ${s.tokens.authState}${s.proxyError !== undefined ? `; error: ${s.proxyError}` : `; ${s.activeCount} relaying`}`,
-				`Upstream: ${s.settings.upstreamUrl.origin}`,
-				`Local proxy: ws://127.0.0.1:${s.settings.localPort}`,
-			);
-		for (const [id, failure] of this.#sessionErrors)
-			lines.push(`${failure.name} [${id}]: error: ${failure.message}`);
-		return lines.join("\n");
 	}
 	showServerStatus(serverId: string): string {
 		const failure = this.#sessionErrors.get(serverId);
@@ -191,15 +180,11 @@ export class App {
 			],
 		};
 	}
-	async runStatusBarAction(): Promise<string> {
-		return this.#sessions.size === 1 && needsSignIn(this.status)
-			? await this.signIn()
-			: this.describe();
-	}
 	async #reload(): Promise<void> {
 		try {
 			const raw = await this.#ports.readSettings();
-			const parsed = parseSettings(raw);
+			const parsed =
+				this.#configs.size === 0 && hasNoServerSettings(raw) ? { servers: [] } : parseSettings(raw);
 			this.#setupError = undefined;
 			const wanted = new Map(parsed.servers.map((s) => [s.id, s]));
 			this.#configs.clear();
@@ -418,23 +403,30 @@ export class App {
 		);
 	}
 	#render(): void {
-		const status = this.status;
-		if (
-			this.#shownStatus !== undefined &&
-			JSON.stringify(this.#shownStatus) === JSON.stringify(status)
-		)
-			return;
-		const previous = this.#shownStatus;
-		this.#shownStatus = status;
-		if (status.kind === "reauth-required" && previous?.kind !== "reauth-required")
+		const reauthRequired = this.status.kind === "reauth-required";
+		if (reauthRequired && !this.#wasReauthRequired) {
 			this.#notify(
 				"Cloudflare Access: sign in again",
 				"A server session expired. Open the Cloudflare Access Servers panel to sign in again.",
 			);
-		this.#ports
-			.updateStatusBar(toStatusBarView(status))
-			.catch((e: unknown) => this.#ports.log(`Updating the status bar failed: ${errorMessage(e)}`));
+		}
+		this.#wasReauthRequired = reauthRequired;
+
+		const view = toStatusBarView(this.listServers().servers, this.#setupError !== undefined);
+		const previous = this.#shownView;
+		if (
+			previous?.text === view.text &&
+			previous?.tone === view.tone &&
+			previous?.tooltip === view.tooltip
+		)
+			return;
+		this.#shownView = view;
+		this.#ports.updateStatusBar(view).catch((e: unknown) => {
+			if (this.#shownView === view) this.#shownView = undefined;
+			this.#ports.log(`Updating the status bar failed: ${errorMessage(e)}`);
+		});
 	}
+
 	#notify(title: string, body: string): void {
 		this.#ports
 			.notify(title, body)

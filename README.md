@@ -53,57 +53,25 @@ Add `orca.example.com` to Access as a self-hosted application and configure it a
 ## Client setup
 
 1. Run `orca plugin install shun-shobon/orca-cloudflare-access`, review the access it asks for, and install it with the `--approve` command it prints.
-2. In the plugin settings, set Upstream URL to `https://orca.example.com`.
-3. Click "Access: signed out" in the status bar and sign in to your IdP in the browser that opens. Setup is done when the item shows "Access: ready".
+2. Open the **Cloudflare Access Servers** panel, select **Settings → Add server**, set Upstream URL to `https://orca.example.com`, and save.
+3. On the panel’s **Status** tab, select **Sign in** for the server and complete sign-in in your browser. Use **Refresh status** to update the connection cards.
 4. Go to Settings → Remote Orca Servers → Add Server and paste the server's pairing link. Orca warns "This link points back to this device"; check "I reach this address through an SSH tunnel" below the warning to register it. Despite the wording, this option accepts any manual tunnel to `127.0.0.1`.
 
 ### Settings
 
-To configure more than one server, set **Servers (JSON)** to a JSON array. Each entry has a stable `id`, an optional display `name`, an HTTPS origin, a local proxy port and an OAuth callback port. IDs should be kept unchanged when editing a server because they identify its saved credentials.
+Use **Add server** to create another form. Each server has a stable ID, an optional display name, an HTTPS origin, a local proxy port, and an OAuth callback port. Match each proxy port to its server’s pairing address. Proxy and callback ports must be distinct across the list.
 
-```json
-[
-	{
-		"id": "server-a",
-		"name": "Server A",
-		"upstreamUrl": "https://server-a.example.com",
-		"localPort": 16768,
-		"callbackPort": 16769
-	},
-	{
-		"id": "server-b",
-		"name": "Server B",
-		"upstreamUrl": "https://server-b.example.com",
-		"localPort": 16770,
-		"callbackPort": 16771
-	}
-]
-```
+**Advanced · JSON preview** shows the current draft as you edit. **Save changes** validates the whole list before applying it. Existing JSON and single-server configurations load into the same form. Manage them from the panel’s **Settings** tab.
 
-Ports must be unique across every proxy and callback listener. A bad JSON value or collision is rejected while existing sessions continue running. Changing a server's upstream origin invalidates its stored client credentials; sign in again after the updated proxy starts. The Cloudflare Access Servers panel provides per-server status, sign-in, and sign-out actions. Orca command handlers receive host context rather than typed user arguments, so targeted server actions live in the panel. With one server, the original commands continue to work without an ID.
-
-The original scalar settings remain supported when **Servers (JSON)** is empty. They map to the reserved ID `legacy-default` and continue to use the existing `credentials` secret. A later server-list configuration can copy matching legacy credentials into that server's per-ID secret; the original secret is retained until the migrated server is explicitly signed out. Credentials are never copied when the configured upstream origin differs.
-
-| Setting             | Default         | Description                                                             |
-| ------------------- | --------------- | ----------------------------------------------------------------------- |
-| Upstream URL        | None (required) | Origin of the Orca server protected by Access                           |
-| Local proxy port    | `16768`         | Port the proxy listens on. Must match the server's `--pairing-address`  |
-| OAuth callback port | `16769`         | Port that receives the sign-in redirect                                 |
-| Servers (JSON)      | Empty           | Optional JSON array replacing the scalar settings with multiple servers |
+Changing a server’s upstream origin invalidates its saved client credentials. Sign in again after the updated proxy starts.
 
 ### Status bar
 
-| Text                  | State                               | On click                                 |
-| --------------------- | ----------------------------------- | ---------------------------------------- |
-| Access: signed out    | Not signed in                       | Sign in                                  |
-| Access: ready         | Signed in, waiting for connections  | Show status                              |
-| Access: n relaying    | Relaying n connections              | Show status                              |
-| Access: sign in again | The refresh token expired           | Sign in                                  |
-| Access: error         | Invalid settings, port in use, etc. | Show status (the tooltip also shows why) |
+The cloud icon shows how many servers have at least one active connection. Hover to see server names and any sign-in or proxy errors.
 
 The plugin checks the access token's remaining lifetime on every connection and refreshes it automatically. You only sign in through the browser the first time and when the grant session expires. Connections already being relayed stay open when the token expires.
 
-The command palette has Sign in, Sign out and Show status. Sign out deletes the stored credentials, so the next sign-in registers a new OAuth client.
+Sign out from the server’s card in the panel. Signing out deletes its stored credentials, so the next sign-in registers a new OAuth client.
 
 ## Troubleshooting
 
